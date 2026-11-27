@@ -13,12 +13,18 @@
     "tabs"
   ],
 
+  "action": {
+    "default_title": "ChromeTile — Move tab to window",
+    "default_popup": "popup/popup.html"
+  },
+
   "options_ui": {
     "page": "options/options.html"
   },
 
-  "background" : {
-    "service_worker": "background.js"
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
   },
 
   "commands": {
@@ -41,6 +47,10 @@
     "201-decrease-main-wins":         { "description": "Decrease the number of windows in the main pane (Recommended: Alt+Shift+.)" },
     "300-next-layout":                { "description": "Cycle to next layout (Recommended: Alt+Shift+Space)" },
     "301-prev-layout":                { "description": "Cycle to previous layout (Recommended: Ctrl+Shift+Space)" },
+    "400-move-tab-win-ccw":           { "description": "Move active tab(s) to previous window counterclockwise (Recommended: Ctrl+Shift+J)" },
+    "401-move-tab-win-cw":            { "description": "Move active tab(s) to next window clockwise (Recommended: Ctrl+Shift+K)" },
+    "402-move-tab-main-win":          { "description": "Move active tab(s) to the main window (Recommended: Ctrl+Shift+Return)" },
+    "403-detach-tab-new-win":         { "description": "Move active tab(s) into a new tiled window (Recommended: Alt+Shift+N)" },
     "900-reevaluate-wins":            { "description": "Force windows to be reevaluated (Recommended: Alt+Shift+Z)" }
   }
 }

@@ -1,7 +1,4 @@
-function isChromebook() {
-    return new Promise(resolve => {
-        chrome.runtime.getPlatformInfo(info => {
-            resolve(info.os === "cros");
-        });
-    });
+export async function isChromebook() {
+    const info = await chrome.runtime.getPlatformInfo();
+    return info.os === "cros";
 }

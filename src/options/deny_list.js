@@ -1,8 +1,8 @@
-class DenyList {
+export class DenyList {
     static _URLs = {
         BLANK: "about:blank",
         CHROME_REMOTE_DESKTOP: "https://remotedesktop.google.com/",
-        DEVTOOLS: "devtools://devtools/"
+        DEVTOOLS: "devtools://devtools/",
     };
 
     static _SEPARATOR = "\n";
@@ -12,7 +12,12 @@ class DenyList {
     }
 
     static parse(denyListString) {
-        console.log(`Updated deny list:\r\n${denyListString}`);
-        return denyListString.split(DenyList._SEPARATOR).map(url => url.trim()).filter(url => url.length > 0);
+        if (typeof denyListString === "string") {
+            return denyListString
+                .split(DenyList._SEPARATOR)
+                .map(url => url.trim())
+                .filter(url => url.length > 0);
+        }
+        return [];
     }
 }

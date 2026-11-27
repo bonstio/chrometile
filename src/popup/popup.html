@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>ChromeTile</title>
+    <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+    <header class="header">
+        <div class="header-text">
+            <h1 id="title">Move tab to window</h1>
+            <p id="subtitle" class="subtitle">Click a tile or press 1-9</p>
+        </div>
+        <button type="button" id="open-options" class="btn btn-ghost" title="Open Options">Options</button>
+    </header>
+
+    <div id="disabled-banner" class="banner" hidden>
+        Auto-tiling is disabled on this device. You can still move tabs below, or enable tiling in Options.
+    </div>
+
+    <main id="displays" class="displays"></main>
+
+    <footer class="footer">
+        <button type="button" id="detach-btn" class="btn btn-primary">New tile (N)</button>
+        <button type="button" id="retile-btn" class="btn btn-secondary">Retile (R)</button>
+    </footer>
+
+    <script type="module" src="popup.js"></script>
+</body>
+</html>
