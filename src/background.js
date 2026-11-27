@@ -16,7 +16,7 @@ function scheduleDisplayRetile() {
         } catch (err) {
             console.error("Failed to retile after display change:", err);
         }
-    }, 250);
+    }, 400);
 }
 
 async function runSafely(label, fn) {

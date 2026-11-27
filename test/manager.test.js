@@ -298,12 +298,15 @@ function createFakeChromeEnv({
     };
 }
 
-function makeDisplay(id, left, top, width, height, isPrimary = false) {
+function makeDisplay(id, left, top, width, height, isPrimary = false, extra = {}) {
     return {
         id,
         isPrimary,
+        isInternal: isPrimary,
+        name: extra.name || (isPrimary ? "Built-in Display" : `External ${id}`),
         workArea: { left, top, width, height },
         bounds: { left, top, width, height },
+        ...extra,
     };
 }
 
@@ -889,5 +892,209 @@ describe("ChromeTileManager MV3 stability", () => {
             [20, 10],
             "Tab 10 should move into window 2 via popup action",
         );
+    });
+
+    it("restores tiled, floating, and maximized windows to external monitor after power-off/on and SW restart", async () => {
+        let nowMs = 10000;
+        const localStorage = createFakeStorage({ layout_d_ext: "Ultrawide", split_pct_d_ext: 0.6 });
+        const sessionStorage = createFakeStorage();
+
+        const laptop = makeDisplay("d_laptop", 0, 0, 1440, 900, true, { isInternal: true, name: "Built-in" });
+        const ext = makeDisplay("d_ext", 1440, 0, 3440, 1400, false, { isInternal: false, name: "DELL U3421WE" });
+
+        const env = createFakeChromeEnv({
+            displays: [laptop, ext],
+            windows: [
+                makeWindow(1, 0, 0, 700, 880),
+                makeWindow(2, 720, 0, 700, 880),
+                makeWindow(3, 2100, 0, 2000, 1400),
+                makeWindow(4, 1450, 0, 680, 1400),
+                makeWindow(5, 4200, 0, 680, 1400),
+                makeWindow(6, 1640, 120, 900, 700), // Will be floated on d_ext
+                makeWindow(7, 1440, 0, 3440, 1400, { state: "maximized" }),
+            ],
+            localStorage,
+            sessionStorage,
+        });
+
+        const sw1 = createChromeTileManager(env.chromeApi, { nowFn: () => nowMs });
+        await sw1.tileWindows();
+
+        // Float window 6 on d_ext at offset (200, 120) relative to d_ext.workArea.
+        env.setFocusedWindowId(6);
+        await sw1.handleCommand("130-float-focused-win");
+        env.setWindowState(6, { left: 1640, top: 120, width: 900, height: 700 });
+        nowMs += 5000;
+        await sw1.tileWindows();
+
+        // Swap window 5 into center main slot of d_ext so slot order is custom: [5, 4, 3].
+        env.setFocusedWindowId(5);
+        await sw1.handleCommand("120-swap-focused-win-main");
+        nowMs += 5000;
+        await sw1.tileWindows();
+
+        // External monitor powers off: ChromeOS dumps ALL windows onto laptop (0..1440).
+        nowMs += 10000;
+        env.setDisplays([laptop]);
+        for (const id of [3, 4, 5, 6, 7]) {
+            env.setWindowState(id, { left: 40, top: 40, width: 1000, height: 800 });
+        }
+        await sw1.tileWindows();
+
+        assert.ok(env.getWindow(5).left < 1440, "While monitor is off, window 5 should be tiled onto laptop");
+        assert.ok(env.getWindow(3).left < 1440, "While monitor is off, window 3 should be tiled onto laptop");
+
+        // While monitor is off, user closes window 4 and opens new window 8 on laptop.
+        nowMs += 5000;
+        env.removeWindow(4);
+        env.addWindow(makeWindow(8, 200, 100, 800, 700));
+        await sw1.tileWindows();
+
+        // Simulate 30-minute sleep (MV3 SW killed and restarted fresh) when monitor powers back on!
+        nowMs += 1800000;
+        env.setDisplays([laptop, ext]);
+        const sw2 = createChromeTileManager(env.chromeApi, { nowFn: () => nowMs });
+        await sw2.tileWindows();
+
+        // Windows 5 (slot 0 = center) and 3 (slot 1 = left) return to d_ext in exact order!
+        assert.ok(env.getWindow(5).left >= 1440, "Window 5 must automatically return to external monitor");
+        assert.ok(env.getWindow(3).left >= 1440, "Window 3 must automatically return to external monitor");
+        assert.ok(
+            env.getWindow(3).left < env.getWindow(5).left,
+            "In Ultrawide layout, restored slot 0 (win 5, center) should be to the right of slot 1 (win 3, left)",
+        );
+
+        // Floating window 6 returns to d_ext at its saved relative offset (1440+200, 0+120).
+        assert.strictEqual(env.getWindow(6).left, 1640, "Floating window 6 should return to its saved x on d_ext");
+        assert.strictEqual(env.getWindow(6).top, 120, "Floating window 6 should return to its saved y on d_ext");
+
+        // Maximized window 7 returns to d_ext and stays maximized.
+        assert.ok(env.getWindow(7).left >= 1440, "Maximized window 7 should return to d_ext");
+        assert.strictEqual(env.getWindow(7).state, "maximized", "Maximized window 7 should stay maximized");
+
+        // Original laptop windows 1 & 2 AND newly opened window 8 stay on laptop.
+        assert.ok(env.getWindow(1).left < 1440, "Window 1 should remain on laptop");
+        assert.ok(env.getWindow(2).left < 1440, "Window 2 should remain on laptop");
+        assert.ok(env.getWindow(8).left < 1440, "Window 8 opened during sleep should stay on laptop");
+    });
+
+    it("restores windows and migrates display layout settings even when ChromeOS allocates a new display ID on wake", async () => {
+        let nowMs = 10000;
+        const localStorage = createFakeStorage({
+            layout_ext_v1: "Ultrawide",
+            main_wins_ext_v1: 1,
+            split_pct_ext_v1: 0.6,
+        });
+        const sessionStorage = createFakeStorage();
+
+        const laptop = makeDisplay("laptop", 0, 0, 1440, 900, true, { isInternal: true, name: "Built-in" });
+        const extV1 = makeDisplay("ext_v1", 1440, 0, 3440, 1400, false, { isInternal: false, name: "DELL U3421WE" });
+
+        const env = createFakeChromeEnv({
+            displays: [laptop, extV1],
+            windows: [
+                makeWindow(1, 0, 0, 1440, 900),
+                makeWindow(2, 2000, 0, 1800, 1400),
+                makeWindow(3, 1450, 0, 680, 1400),
+            ],
+            localStorage,
+            sessionStorage,
+        });
+
+        const manager = createChromeTileManager(env.chromeApi, { nowFn: () => nowMs });
+        await manager.tileWindows();
+
+        // Monitor powers off -> laptop only.
+        nowMs += 10000;
+        env.setDisplays([laptop]);
+        env.setWindowState(2, { left: 10, top: 10, width: 700, height: 800 });
+        env.setWindowState(3, { left: 720, top: 10, width: 700, height: 800 });
+        await manager.tileWindows();
+
+        // Monitor powers back on with brand-new ID "ext_v2" but same name & resolution!
+        nowMs += 10000;
+        const extV2 = makeDisplay("ext_v2", 1440, 0, 3440, 1400, false, { isInternal: false, name: "DELL U3421WE" });
+        env.setDisplays([laptop, extV2]);
+        await manager.tileWindows();
+
+        assert.ok(env.getWindow(2).left >= 1440, "Window 2 should return to reconnected monitor with new ID ext_v2");
+        assert.ok(env.getWindow(3).left >= 1440, "Window 3 should return to reconnected monitor with new ID ext_v2");
+
+        const migrated = await localStorage.get(["layout_ext_v2", "split_pct_ext_v2"]);
+        assert.strictEqual(migrated.layout_ext_v2, "Ultrawide", "Ultrawide layout should migrate from ext_v1 to ext_v2");
+        assert.strictEqual(migrated.split_pct_ext_v2, 0.6, "Split percentage should migrate from ext_v1 to ext_v2");
+    });
+
+    it("restores windows cleanly even when OS evacuates them to laptop 50ms before removing the display", async () => {
+        let nowMs = 10000;
+        const laptop = makeDisplay("laptop", 0, 0, 1440, 900, true, { isInternal: true, name: "Built-in" });
+        const ext = makeDisplay("ext", 1440, 0, 2560, 1400, false, { isInternal: false, name: "LG 27" });
+
+        const env = createFakeChromeEnv({
+            displays: [laptop, ext],
+            windows: [
+                makeWindow(1, 0, 0, 1440, 900),
+                makeWindow(2, 1440, 0, 1280, 1400),
+                makeWindow(3, 2720, 0, 1280, 1400),
+            ],
+        });
+
+        const manager = createChromeTileManager(env.chromeApi, { nowFn: () => nowMs });
+        await manager.tileWindows();
+
+        // Teardown race: at t=20000 OS evacuates wins 2 & 3 onto laptop while ext is still in getInfo().
+        nowMs = 20000;
+        env.setWindowState(2, { left: 10, top: 10, width: 700, height: 800 });
+        env.setWindowState(3, { left: 720, top: 10, width: 700, height: 800 });
+        await manager.tileWindows();
+
+        // 50ms later, ext disappears from getInfo().
+        nowMs = 20050;
+        env.setDisplays([laptop]);
+        await manager.tileWindows();
+
+        // Later, ext powers back on.
+        nowMs = 60000;
+        env.setDisplays([laptop, ext]);
+        await manager.tileWindows();
+
+        assert.ok(env.getWindow(2).left >= 1440, "Window 2 should restore to ext despite OS teardown race");
+        assert.ok(env.getWindow(3).left >= 1440, "Window 3 should restore to ext despite OS teardown race");
+        assert.ok(env.getWindow(1).left < 1440, "Window 1 should remain on laptop");
+    });
+
+    it("restores a partially reconnected display (3 -> 1 -> 2 monitors) via per-display snapshot", async () => {
+        let nowMs = 10000;
+        const laptop = makeDisplay("laptop", 0, 0, 1440, 900, true, { isInternal: true, name: "Built-in" });
+        const leftMon = makeDisplay("left", -1920, 0, 1920, 1080, false, { isInternal: false, name: "Left Mon" });
+        const rightMon = makeDisplay("right", 1440, 0, 2560, 1400, false, { isInternal: false, name: "Right Mon" });
+
+        const env = createFakeChromeEnv({
+            displays: [laptop, leftMon, rightMon],
+            windows: [
+                makeWindow(1, 0, 0, 1440, 900),
+                makeWindow(2, -1900, 0, 1900, 1080),
+                makeWindow(3, 1450, 0, 2500, 1400),
+            ],
+        });
+
+        const manager = createChromeTileManager(env.chromeApi, { nowFn: () => nowMs });
+        await manager.tileWindows();
+
+        // Both external monitors power off -> laptop only.
+        nowMs += 10000;
+        env.setDisplays([laptop]);
+        env.setWindowState(2, { left: 20, top: 20, width: 700, height: 800 });
+        env.setWindowState(3, { left: 720, top: 20, width: 700, height: 800 });
+        await manager.tileWindows();
+
+        // Only rightMon powers back on (unseen 2-monitor combo {laptop, rightMon}).
+        nowMs += 10000;
+        env.setDisplays([laptop, rightMon]);
+        await manager.tileWindows();
+
+        assert.ok(env.getWindow(3).left >= 1440, "Window 3 should restore back to rightMon on partial reconnect");
+        assert.ok(env.getWindow(1).left < 1440 && env.getWindow(1).left >= 0, "Window 1 should stay on laptop");
+        assert.ok(env.getWindow(2).left < 1440 && env.getWindow(2).left >= 0, "Window 2 from still-off leftMon stays on laptop");
     });
 });

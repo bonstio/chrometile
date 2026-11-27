@@ -7,7 +7,9 @@ import {
     LAYOUTS,
     Rotation,
     WindowState,
+    assignDisplaySignatures,
     boundsMatch,
+    captureTopologySnapshot,
     computeDisplayPlan,
     computeLayoutBounds,
     computeNextLayout,
@@ -16,13 +18,17 @@ import {
     computeOverlapArea,
     computeRotatedFocusWindowId,
     computeTabMoveTargetWindowId,
+    filterUsableDisplays,
     findDisplayForWindow,
+    getTopologyKey,
     isInSingleTabIgnoreList,
     isTileableWindow,
     moveWindowToDisplayOrder,
     normalizeDisplaySettings,
     parseMargin,
+    planDisplayTopologyTransition,
     reconcileDisplayState,
+    recordTopologySnapshots,
     rotateWindowInOrder,
     selectTabsToMove,
     shouldUpdateWindowBounds,
@@ -561,6 +567,133 @@ describe("Settings normalization and command transition helpers", () => {
             result.excludedWindowIds,
             [],
             "Transient dragging window 99 must not be permanently added to excludedWindowIds",
+        );
+    });
+});
+
+describe("Display topology signatures, teardown rollback, and restore planning", () => {
+    it("filters disabled or zero-sized displays and uniquely indexes identical dual monitors", () => {
+        const usable = filterUsableDisplays([
+            { id: "ok", isEnabled: true, workArea: { left: 0, top: 0, width: 1920, height: 1080 } },
+            { id: "off", isEnabled: false, workArea: { left: 1920, top: 0, width: 1920, height: 1080 } },
+            { id: "zero", isEnabled: true, workArea: { left: 0, top: 0, width: 0, height: 0 } },
+        ]);
+        assert.deepStrictEqual(
+            usable.map(d => d.id),
+            ["ok"],
+            "filterUsableDisplays should exclude disabled and zero-sized displays",
+        );
+
+        const dualIdentical = [
+            {
+                id: "right",
+                name: "DELL U2723QE",
+                isInternal: false,
+                workArea: { left: 2560, top: 0, width: 2560, height: 1400 },
+                bounds: { left: 2560, top: 0, width: 2560, height: 1440 },
+            },
+            {
+                id: "left",
+                name: "DELL U2723QE",
+                isInternal: false,
+                workArea: { left: 0, top: 0, width: 2560, height: 1400 },
+                bounds: { left: 0, top: 0, width: 2560, height: 1440 },
+            },
+        ];
+        const signed = assignDisplaySignatures(dualIdentical);
+        const byId = new Map(signed.map(e => [e.id, e.signature]));
+        assert.strictEqual(
+            byId.get("left"),
+            "ext|DELL U2723QE|2560x1440#0",
+            "Leftmost identical monitor should receive occurrence index #0",
+        );
+        assert.strictEqual(
+            byId.get("right"),
+            "ext|DELL U2723QE|2560x1440#1",
+            "Rightmost identical monitor should receive occurrence index #1",
+        );
+    });
+
+    it("rolls back a rapid multi-event teardown burst right before a monitor disconnects", () => {
+        const laptop = {
+            id: "int",
+            name: "Built-in",
+            isInternal: true,
+            isPrimary: true,
+            workArea: { left: 0, top: 0, width: 1440, height: 900 },
+            bounds: { left: 0, top: 0, width: 1440, height: 900 },
+        };
+        const ext = {
+            id: "ext",
+            name: "DELL U3421WE",
+            isInternal: false,
+            isPrimary: false,
+            workArea: { left: 1440, top: 0, width: 3440, height: 1400 },
+            bounds: { left: 1440, top: 0, width: 3440, height: 1440 },
+        };
+        const dualDisplays = [laptop, ext];
+        const dualEntries = assignDisplaySignatures(dualDisplays);
+        const dualKey = getTopologyKey(dualEntries);
+
+        const stableWindows = [
+            makeWindow(1, 0, 0, 1440, 900),
+            makeWindow(2, 1440, 0, 1700, 1400),
+            makeWindow(3, 3140, 0, 1700, 1400),
+        ];
+        const stableRec = reconcileDisplayState(dualDisplays, stableWindows, {}, []);
+        const stableSnap = captureTopologySnapshot(dualEntries, stableWindows, stableRec, 10000);
+        let history = recordTopologySnapshots({}, dualKey, stableSnap, 10000, 2000);
+
+        // OS evacuates window 2 at t=20010, then window 3 at t=20040 while ext is still listed.
+        const mid1Windows = [
+            makeWindow(1, 0, 0, 720, 900),
+            makeWindow(2, 720, 0, 720, 900),
+            makeWindow(3, 1440, 0, 3440, 1400),
+        ];
+        const mid1Rec = reconcileDisplayState(dualDisplays, mid1Windows, {}, []);
+        history = recordTopologySnapshots(
+            history,
+            dualKey,
+            captureTopologySnapshot(dualEntries, mid1Windows, mid1Rec, 20010),
+            20010,
+            2000,
+        );
+
+        const mid2Windows = [
+            makeWindow(1, 0, 0, 480, 900),
+            makeWindow(2, 480, 0, 480, 900),
+            makeWindow(3, 960, 0, 480, 900),
+        ];
+        const mid2Rec = reconcileDisplayState(dualDisplays, mid2Windows, {}, []);
+        history = recordTopologySnapshots(
+            history,
+            dualKey,
+            captureTopologySnapshot(dualEntries, mid2Windows, mid2Rec, 20040),
+            20040,
+            2000,
+        );
+
+        // At t=20100 ext vanishes -> transition to laptop-only rolls back dual snapshot to t=10000.
+        const disconnectPlan = planDisplayTopologyTransition(
+            [laptop],
+            mid2Windows,
+            {
+                activeTopologyKey: dualKey,
+                activeDisplayIds: ["int", "ext"],
+                activeDisplaySignatures: dualEntries.map(e => e.signature),
+                topologySnapshots: history.topologySnapshots,
+                displaySnapshots: history.displaySnapshots,
+            },
+            2,
+            20100,
+            2000,
+        );
+
+        const savedDualExt = disconnectPlan.topologySnapshots[dualKey].latest.displays.find(d => d.id === "ext");
+        assert.deepStrictEqual(
+            savedDualExt.windowOrder,
+            [2, 3],
+            "Rapid teardown burst before monitor disconnect must roll back to the pre-burst layout [2, 3]",
         );
     });
 });

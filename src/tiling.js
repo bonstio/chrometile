@@ -20,6 +20,7 @@ export const DEFAULT_MARGIN = 2;
 export const MIN_SPLIT_PCT = 0.1;
 export const MAX_SPLIT_PCT = 0.9;
 export const SPLIT_STEP = 0.05;
+export const TEARDOWN_ROLLBACK_MS = 2000;
 
 function clampBoundsToArea(bounds, area, margin) {
     const safeMargin = Math.max(0, Math.round(margin));
@@ -669,4 +670,538 @@ export function selectTabsToMove(tabs) {
     }
     return [];
 }
+
+/**
+ * Filter to active displays with valid work areas so disabled or 0x0 displays
+ * are never treated as layout targets.
+ */
+export function filterUsableDisplays(displays) {
+    if (Array.isArray(displays)) {
+        return displays.filter(display => {
+            const enabled = display && display.isEnabled !== false;
+            const area = display && display.workArea;
+            const hasSize = area && Number.isFinite(area.width) && Number.isFinite(area.height)
+                && area.width > 0 && area.height > 0;
+            return Boolean(enabled && hasSize);
+        });
+    }
+    return [];
+}
+
+/**
+ * Assign a stable signature to each display based on internal/external kind,
+ * hardware name, and bounds dimensions (plus spatial occurrence index for
+ * identical dual monitors) so reconnected monitors still match even if ChromeOS
+ * allocates a fresh display.id after DP/HDMI power-cycling.
+ */
+export function assignDisplaySignatures(displays) {
+    const sortedForIndexing = displays
+        .map((display, originalIndex) => ({ display, originalIndex }))
+        .sort((a, b) => {
+            const aBounds = a.display.bounds || a.display.workArea;
+            const bBounds = b.display.bounds || b.display.workArea;
+            if (aBounds.left !== bBounds.left) {
+                return aBounds.left - bBounds.left;
+            }
+            if (aBounds.top !== bBounds.top) {
+                return aBounds.top - bBounds.top;
+            }
+            return String(a.display.id).localeCompare(String(b.display.id));
+        });
+
+    const seenBaseCounts = new Map();
+    const signaturesByIndex = new Array(displays.length);
+
+    for (const item of sortedForIndexing) {
+        const display = item.display;
+        const kind = display.isInternal ? "int" : "ext";
+        const name = typeof display.name === "string" ? display.name.trim() : "";
+        const bounds = display.bounds || display.workArea;
+        const base = `${kind}|${name}|${bounds.width}x${bounds.height}`;
+        const count = seenBaseCounts.get(base) || 0;
+        seenBaseCounts.set(base, count + 1);
+        signaturesByIndex[item.originalIndex] = `${base}#${count}`;
+    }
+
+    return displays.map((display, idx) => ({
+        display,
+        id: display.id,
+        signature: signaturesByIndex[idx],
+    }));
+}
+
+export function getTopologyKey(displayEntries) {
+    return displayEntries
+        .map(entry => entry.signature)
+        .sort()
+        .join("::");
+}
+
+function clampFloatingBoundsToArea(savedFloating, area, margin) {
+    const safeMargin = Math.max(0, Math.round(margin));
+    const width = Math.max(1, Math.min(Math.round(savedFloating.width), Math.max(1, area.width - (2 * safeMargin))));
+    const height = Math.max(1, Math.min(Math.round(savedFloating.height), Math.max(1, area.height - (2 * safeMargin))));
+    const maxLeft = area.left + Math.max(0, area.width - width);
+    const maxTop = area.top + Math.max(0, area.height - height);
+    const left = Math.max(area.left, Math.min(maxLeft, Math.round(area.left + savedFloating.relLeft)));
+    const top = Math.max(area.top, Math.min(maxTop, Math.round(area.top + savedFloating.relTop)));
+    return { left, top, width, height };
+}
+
+function snapshotLayoutsEqual(a, b) {
+    if (a && b && Array.isArray(a.displays) && Array.isArray(b.displays)) {
+        if (a.displays.length !== b.displays.length) {
+            return false;
+        }
+        for (let i = 0; i < a.displays.length; i++) {
+            const da = a.displays[i];
+            const db = b.displays[i];
+            if (da.signature !== db.signature) {
+                return false;
+            }
+            if (JSON.stringify(da.windowOrder) !== JSON.stringify(db.windowOrder)) {
+                return false;
+            }
+            if (JSON.stringify(da.floatingWindows) !== JSON.stringify(db.floatingWindows)) {
+                return false;
+            }
+            if (JSON.stringify(da.maximizedWindowIds) !== JSON.stringify(db.maximizedWindowIds)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+function displaySnapshotsEqual(a, b) {
+    if (a && b) {
+        return a.signature === b.signature
+            && JSON.stringify(a.windowOrder) === JSON.stringify(b.windowOrder)
+            && JSON.stringify(a.floatingWindows) === JSON.stringify(b.floatingWindows)
+            && JSON.stringify(a.maximizedWindowIds) === JSON.stringify(b.maximizedWindowIds);
+    }
+    return false;
+}
+
+export function captureTopologySnapshot(
+    displayEntries,
+    openWindows,
+    reconciled,
+    nowMs,
+) {
+    const openWindowById = new Map();
+    for (const win of openWindows) {
+        if (win && typeof win.id === "number") {
+            openWindowById.set(win.id, win);
+        }
+    }
+    const excludedSet = new Set(reconciled.excludedWindowIds || []);
+
+    const displayRecords = displayEntries.map(entry => {
+        const displayId = entry.id;
+        const area = entry.display.workArea;
+        const windowOrder = [...(reconciled.windowOrderByDisplay[displayId] || [])];
+        const floatingWindows = [];
+        const maximizedWindowIds = [];
+
+        for (const win of openWindowById.values()) {
+            const ownerId = reconciled.displayByWindowId.get(win.id);
+            if (ownerId === displayId) {
+                if (excludedSet.has(win.id) && win.state === "normal" && win.type !== "devtools") {
+                    floatingWindows.push({
+                        id: win.id,
+                        relLeft: Number.isFinite(win.left) ? Math.round(win.left - area.left) : 0,
+                        relTop: Number.isFinite(win.top) ? Math.round(win.top - area.top) : 0,
+                        width: Number.isFinite(win.width) ? Math.round(win.width) : area.width,
+                        height: Number.isFinite(win.height) ? Math.round(win.height) : area.height,
+                    });
+                } else if (win.state === "maximized" || win.state === "fullscreen") {
+                    maximizedWindowIds.push(win.id);
+                }
+            }
+        }
+
+        return {
+            id: displayId,
+            signature: entry.signature,
+            windowOrder,
+            floatingWindows,
+            maximizedWindowIds,
+        };
+    });
+
+    return {
+        savedAt: nowMs,
+        displays: displayRecords,
+    };
+}
+
+/**
+ * Update topology and per-display snapshot history with teardown-burst protection:
+ * keeps `previous` pinned to the last stable layout if rapid changes happen
+ * within `teardownRollbackMs` so an OS display-disconnect cascade can be rolled back.
+ */
+export function recordTopologySnapshots(
+    sessionState,
+    topologyKey,
+    snapshotEntry,
+    nowMs,
+    teardownRollbackMs = TEARDOWN_ROLLBACK_MS,
+) {
+    const nextTopologySnapshots = { ...(sessionState.topologySnapshots || {}) };
+    const existingTopology = nextTopologySnapshots[topologyKey];
+
+    if (existingTopology && existingTopology.latest) {
+        if (snapshotLayoutsEqual(existingTopology.latest, snapshotEntry) === false) {
+            const ageSinceLatest = nowMs - existingTopology.latest.savedAt;
+            if (ageSinceLatest >= teardownRollbackMs) {
+                nextTopologySnapshots[topologyKey] = {
+                    latest: snapshotEntry,
+                    previous: existingTopology.latest,
+                };
+            } else {
+                nextTopologySnapshots[topologyKey] = {
+                    latest: snapshotEntry,
+                    previous: existingTopology.previous || existingTopology.latest,
+                };
+            }
+        }
+    } else {
+        nextTopologySnapshots[topologyKey] = {
+            latest: snapshotEntry,
+            previous: null,
+        };
+    }
+
+    const nextDisplaySnapshots = { ...(sessionState.displaySnapshots || {}) };
+    for (const dispRecord of snapshotEntry.displays) {
+        const nextSingle = {
+            savedAt: nowMs,
+            ...dispRecord,
+        };
+        const existingSingle = nextDisplaySnapshots[dispRecord.signature];
+        if (existingSingle && existingSingle.latest) {
+            if (displaySnapshotsEqual(existingSingle.latest, nextSingle) === false) {
+                const ageSinceLatest = nowMs - existingSingle.latest.savedAt;
+                if (ageSinceLatest >= teardownRollbackMs) {
+                    nextDisplaySnapshots[dispRecord.signature] = {
+                        latest: nextSingle,
+                        previous: existingSingle.latest,
+                    };
+                } else {
+                    nextDisplaySnapshots[dispRecord.signature] = {
+                        latest: nextSingle,
+                        previous: existingSingle.previous || existingSingle.latest,
+                    };
+                }
+            }
+        } else {
+            nextDisplaySnapshots[dispRecord.signature] = {
+                latest: nextSingle,
+                previous: null,
+            };
+        }
+    }
+
+    return {
+        topologySnapshots: nextTopologySnapshots,
+        displaySnapshots: nextDisplaySnapshots,
+    };
+}
+
+function rollbackIfRecentTeardown(historyEntry, nowMs, teardownRollbackMs) {
+    if (historyEntry && historyEntry.latest && historyEntry.previous) {
+        const age = nowMs - historyEntry.latest.savedAt;
+        if (age >= 0 && age <= teardownRollbackMs) {
+            return {
+                latest: historyEntry.previous,
+                previous: null,
+            };
+        }
+    }
+    return historyEntry;
+}
+
+function matchSavedDisplaysToCurrent(savedDisplays, currentEntries) {
+    const matched = new Map(); // currentDisplayId -> savedDisplayRecord
+    const usedSavedIndices = new Set();
+
+    // Pass 1: exact display.id match.
+    for (const entry of currentEntries) {
+        const savedIdx = savedDisplays.findIndex(
+            (saved, idx) => (usedSavedIndices.has(idx) === false) && saved.id === entry.id,
+        );
+        if (savedIdx >= 0) {
+            usedSavedIndices.add(savedIdx);
+            matched.set(entry.id, savedDisplays[savedIdx]);
+        }
+    }
+
+    // Pass 2: signature fallback when ChromeOS allocates a new display.id on wake.
+    for (const entry of currentEntries) {
+        if (matched.has(entry.id) === false) {
+            const savedIdx = savedDisplays.findIndex(
+                (saved, idx) => (usedSavedIndices.has(idx) === false) && saved.signature === entry.signature,
+            );
+            if (savedIdx >= 0) {
+                usedSavedIndices.add(savedIdx);
+                matched.set(entry.id, savedDisplays[savedIdx]);
+            }
+        }
+    }
+
+    return matched;
+}
+
+/**
+ * Detect display topology transitions (monitor power-off / power-on / reconnect)
+ * and compute any cross-display window restoration moves needed to return windows
+ * back to their pre-disconnect displays and exact slot order.
+ */
+export function planDisplayTopologyTransition(
+    displays,
+    openWindows,
+    sessionState,
+    margin,
+    nowMs,
+    teardownRollbackMs = TEARDOWN_ROLLBACK_MS,
+) {
+    const displayEntries = assignDisplaySignatures(displays);
+    const currentTopologyKey = getTopologyKey(displayEntries);
+    const currentDisplayIds = displayEntries.map(entry => entry.id);
+    const currentDisplaySignatures = displayEntries.map(entry => entry.signature);
+
+    const previousTopologyKey = sessionState.activeTopologyKey || null;
+    const previousDisplayIds = new Set(
+        Array.isArray(sessionState.activeDisplayIds) ? sessionState.activeDisplayIds : [],
+    );
+    const previousDisplaySignatures = new Set(
+        Array.isArray(sessionState.activeDisplaySignatures) ? sessionState.activeDisplaySignatures : [],
+    );
+
+    const topologySnapshots = { ...(sessionState.topologySnapshots || {}) };
+    const displaySnapshots = { ...(sessionState.displaySnapshots || {}) };
+
+    if (previousTopologyKey === null || previousTopologyKey === currentTopologyKey) {
+        return {
+            transitioned: false,
+            restored: false,
+            displayEntries,
+            currentTopologyKey,
+            currentDisplayIds,
+            currentDisplaySignatures,
+            topologySnapshots,
+            displaySnapshots,
+            restoredWindowOrderByDisplay: null,
+            movesToApply: [],
+        };
+    }
+
+    // Roll back any snapshot updated inside the OS display-teardown window right before disconnect.
+    if (topologySnapshots[previousTopologyKey]) {
+        topologySnapshots[previousTopologyKey] = rollbackIfRecentTeardown(
+            topologySnapshots[previousTopologyKey],
+            nowMs,
+            teardownRollbackMs,
+        );
+    }
+    for (const prevSig of previousDisplaySignatures) {
+        if (currentDisplaySignatures.includes(prevSig) === false && displaySnapshots[prevSig]) {
+            displaySnapshots[prevSig] = rollbackIfRecentTeardown(
+                displaySnapshots[prevSig],
+                nowMs,
+                teardownRollbackMs,
+            );
+        }
+    }
+
+    // Identify displays that just powered on / reconnected.
+    const reconnectedEntries = displayEntries.filter(
+        entry => (previousDisplayIds.has(entry.id) === false)
+            && (previousDisplaySignatures.has(entry.signature) === false),
+    );
+
+    if (reconnectedEntries.length === 0) {
+        return {
+            transitioned: true,
+            restored: false,
+            displayEntries,
+            currentTopologyKey,
+            currentDisplayIds,
+            currentDisplaySignatures,
+            topologySnapshots,
+            displaySnapshots,
+            restoredWindowOrderByDisplay: null,
+            movesToApply: [],
+        };
+    }
+
+    const openWindowById = new Map();
+    for (const win of openWindows) {
+        if (win && typeof win.id === "number") {
+            openWindowById.set(win.id, win);
+        }
+    }
+    const excludedSet = new Set(
+        Array.isArray(sessionState.excludedWindowIds) ? sessionState.excludedWindowIds : [],
+    );
+
+    const currentEntryById = new Map(displayEntries.map(entry => [entry.id, entry]));
+    const restoredWindowOrderByDisplay = {};
+    for (const entry of displayEntries) {
+        restoredWindowOrderByDisplay[entry.id] = [];
+    }
+
+    const movesToApply = [];
+    const claimedWindowIds = new Set();
+
+    function applySavedRecordToDisplay(entry, savedRecord) {
+        const targetDisplay = entry.display;
+        const area = targetDisplay.workArea;
+
+        for (const winId of (savedRecord.windowOrder || [])) {
+            const win = openWindowById.get(winId);
+            if (win && (claimedWindowIds.has(winId) === false)) {
+                claimedWindowIds.add(winId);
+                restoredWindowOrderByDisplay[entry.id].push(winId);
+
+                const currentOwner = findDisplayForWindow(win, displays);
+                const onDifferentDisplay = currentOwner && currentOwner.id !== entry.id;
+                const isFloating = excludedSet.has(winId);
+                if (onDifferentDisplay && win.state === "normal" && (isFloating === false)) {
+                    const safeWidth = Number.isFinite(win.width)
+                        ? Math.min(win.width, Math.max(1, area.width - (2 * margin)))
+                        : Math.max(1, area.width - (2 * margin));
+                    const safeHeight = Number.isFinite(win.height)
+                        ? Math.min(win.height, Math.max(1, area.height - (2 * margin)))
+                        : Math.max(1, area.height - (2 * margin));
+                    movesToApply.push({
+                        kind: "tiled",
+                        windowId: winId,
+                        targetDisplayId: entry.id,
+                        bounds: {
+                            left: Math.round(area.left + margin),
+                            top: Math.round(area.top + margin),
+                            width: Math.round(safeWidth),
+                            height: Math.round(safeHeight),
+                        },
+                    });
+                }
+            }
+        }
+
+        for (const savedFloat of (savedRecord.floatingWindows || [])) {
+            const win = openWindowById.get(savedFloat.id);
+            if (win && excludedSet.has(win.id) && win.state === "normal") {
+                const currentOwner = findDisplayForWindow(win, displays);
+                if (currentOwner && currentOwner.id !== entry.id) {
+                    movesToApply.push({
+                        kind: "floating",
+                        windowId: win.id,
+                        targetDisplayId: entry.id,
+                        bounds: clampFloatingBoundsToArea(savedFloat, area, margin),
+                    });
+                }
+            }
+        }
+
+        for (const winId of (savedRecord.maximizedWindowIds || [])) {
+            const win = openWindowById.get(winId);
+            if (win && (win.state === "maximized" || win.state === "fullscreen")) {
+                const currentOwner = findDisplayForWindow(win, displays);
+                if (currentOwner && currentOwner.id !== entry.id) {
+                    const safeWidth = Math.max(1, Math.round(area.width * 0.8));
+                    const safeHeight = Math.max(1, Math.round(area.height * 0.8));
+                    movesToApply.push({
+                        kind: "maximized",
+                        windowId: win.id,
+                        targetDisplayId: entry.id,
+                        restoreState: win.state,
+                        bounds: {
+                            left: Math.round(area.left + margin),
+                            top: Math.round(area.top + margin),
+                            width: safeWidth,
+                            height: safeHeight,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    const exactTopologySnapshot = topologySnapshots[currentTopologyKey]
+        ? topologySnapshots[currentTopologyKey].latest
+        : null;
+
+    let restored = false;
+
+    if (exactTopologySnapshot && Array.isArray(exactTopologySnapshot.displays)) {
+        const matched = matchSavedDisplaysToCurrent(exactTopologySnapshot.displays, displayEntries);
+        if (matched.size > 0) {
+            restored = true;
+            for (const entry of displayEntries) {
+                const savedRecord = matched.get(entry.id);
+                if (savedRecord) {
+                    applySavedRecordToDisplay(entry, savedRecord);
+                }
+            }
+        }
+    } else {
+        // Partial reconnect (e.g. 3 -> 1 -> 2 displays): restore each reconnected display from its own snapshot.
+        for (const entry of reconnectedEntries) {
+            const savedSingle = displaySnapshots[entry.signature]
+                ? displaySnapshots[entry.signature].latest
+                : null;
+            if (savedSingle) {
+                restored = true;
+                applySavedRecordToDisplay(entry, savedSingle);
+            }
+        }
+        // Keep existing displays' remaining window order intact (minus windows reclaimed by reconnected displays).
+        if (restored) {
+            const storedOrders = (sessionState && sessionState.windowOrderByDisplay) || {};
+            for (const entry of displayEntries) {
+                if (reconnectedEntries.includes(entry) === false) {
+                    const existing = Array.isArray(storedOrders[entry.id]) ? storedOrders[entry.id] : [];
+                    for (const winId of existing) {
+                        if (openWindowById.has(winId) && (claimedWindowIds.has(winId) === false)) {
+                            claimedWindowIds.add(winId);
+                            restoredWindowOrderByDisplay[entry.id].push(winId);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Preserve any windows created while the monitor was off on whichever display they currently occupy.
+    if (restored) {
+        const storedOrders = (sessionState && sessionState.windowOrderByDisplay) || {};
+        for (const [dispId, ids] of Object.entries(storedOrders)) {
+            if (currentEntryById.has(dispId) && Array.isArray(ids)) {
+                for (const winId of ids) {
+                    if (openWindowById.has(winId) && (claimedWindowIds.has(winId) === false)) {
+                        claimedWindowIds.add(winId);
+                        restoredWindowOrderByDisplay[dispId].push(winId);
+                    }
+                }
+            }
+        }
+    }
+
+    return {
+        transitioned: true,
+        restored,
+        displayEntries,
+        currentTopologyKey,
+        currentDisplayIds,
+        currentDisplaySignatures,
+        topologySnapshots,
+        displaySnapshots,
+        restoredWindowOrderByDisplay: restored ? restoredWindowOrderByDisplay : null,
+        movesToApply,
+    };
+}
+
 

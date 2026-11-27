@@ -6,7 +6,10 @@ import {
     DEFAULT_MARGIN,
     DEFAULT_SPLIT_PCT,
     Rotation,
+    TEARDOWN_ROLLBACK_MS,
     WindowState,
+    assignDisplaySignatures,
+    captureTopologySnapshot,
     computeDisplayPlan,
     computeNextLayout,
     computeNextMainWins,
@@ -14,11 +17,14 @@ import {
     computeRotatedFocusWindowId,
     computeTabMoveTargetWindowId,
     extractBounds,
+    filterUsableDisplays,
     findDisplayForWindow,
     moveWindowToDisplayOrder,
     normalizeDisplaySettings,
     parseMargin,
+    planDisplayTopologyTransition,
     reconcileDisplayState,
+    recordTopologySnapshots,
     rotateWindowInOrder,
     selectTabsToMove,
     swapWindowWithMainInOrder,
@@ -34,6 +40,11 @@ function emptySessionState() {
         windowOrderByDisplay: {},
         excludedWindowIds: [],
         lastAppliedBounds: {},
+        activeTopologyKey: null,
+        activeDisplayIds: [],
+        activeDisplaySignatures: [],
+        topologySnapshots: {},
+        displaySnapshots: {},
     };
 }
 
@@ -69,6 +80,9 @@ export function createChromeTileManager(chromeApi, options = {}) {
     const tabDetachCorrelationMs = typeof options.tabDetachCorrelationMs === "number"
         ? options.tabDetachCorrelationMs
         : TAB_DETACH_CORRELATION_MS;
+    const teardownRollbackMs = typeof options.teardownRollbackMs === "number"
+        ? options.teardownRollbackMs
+        : TEARDOWN_ROLLBACK_MS;
 
     const sessionStorage = (chromeApi.storage && chromeApi.storage.session)
         ? chromeApi.storage.session
@@ -162,6 +176,11 @@ export function createChromeTileManager(chromeApi, options = {}) {
                 windowOrderByDisplay: value.windowOrderByDisplay || {},
                 excludedWindowIds: Array.isArray(value.excludedWindowIds) ? value.excludedWindowIds : [],
                 lastAppliedBounds: value.lastAppliedBounds || {},
+                activeTopologyKey: typeof value.activeTopologyKey === "string" ? value.activeTopologyKey : null,
+                activeDisplayIds: Array.isArray(value.activeDisplayIds) ? value.activeDisplayIds : [],
+                activeDisplaySignatures: Array.isArray(value.activeDisplaySignatures) ? value.activeDisplaySignatures : [],
+                topologySnapshots: value.topologySnapshots || {},
+                displaySnapshots: value.displaySnapshots || {},
             };
         }
         return emptySessionState();
@@ -187,12 +206,70 @@ export function createChromeTileManager(chromeApi, options = {}) {
         return await chromeApi.storage.local.get(defaults);
     }
 
-    async function loadSnapshot() {
-        const displays = await chromeApi.system.display.getInfo();
+    async function migrateDisplayLocalSettingsIfNeeded(displayEntries, savedDisplays, localSettings) {
+        if (Array.isArray(savedDisplays) && savedDisplays.length > 0) {
+            const existingRaw = await chromeApi.storage.local.get(null);
+            const updates = {};
+
+            for (const entry of displayEntries) {
+                const hasOwnLayout = Object.prototype.hasOwnProperty.call(existingRaw, `layout_${entry.id}`);
+                if (hasOwnLayout === false) {
+                    const savedMatch = savedDisplays.find(
+                        saved => saved.signature === entry.signature && saved.id !== entry.id,
+                    );
+                    if (savedMatch) {
+                        const oldLayoutKey = `layout_${savedMatch.id}`;
+                        const oldMainKey = `main_wins_${savedMatch.id}`;
+                        const oldSplitKey = `split_pct_${savedMatch.id}`;
+                        if (Object.prototype.hasOwnProperty.call(existingRaw, oldLayoutKey)) {
+                            updates[`layout_${entry.id}`] = existingRaw[oldLayoutKey];
+                            localSettings[`layout_${entry.id}`] = existingRaw[oldLayoutKey];
+                        }
+                        if (Object.prototype.hasOwnProperty.call(existingRaw, oldMainKey)) {
+                            updates[`main_wins_${entry.id}`] = existingRaw[oldMainKey];
+                            localSettings[`main_wins_${entry.id}`] = existingRaw[oldMainKey];
+                        }
+                        if (Object.prototype.hasOwnProperty.call(existingRaw, oldSplitKey)) {
+                            updates[`split_pct_${entry.id}`] = existingRaw[oldSplitKey];
+                            localSettings[`split_pct_${entry.id}`] = existingRaw[oldSplitKey];
+                        }
+                    }
+                }
+            }
+
+            if (Object.keys(updates).length > 0) {
+                await chromeApi.storage.local.set(updates);
+            }
+        }
+    }
+
+    async function executeCrossDisplayRestoreMoves(movesToApply, lastAppliedBounds) {
+        if (movesToApply.length === 0) {
+            return;
+        }
+        await Promise.all(movesToApply.map(async (move) => {
+            delete lastAppliedBounds[String(move.windowId)];
+            try {
+                if (move.kind === "maximized") {
+                    await chromeApi.windows.update(move.windowId, { state: "normal" });
+                    await chromeApi.windows.update(move.windowId, move.bounds);
+                    await chromeApi.windows.update(move.windowId, { state: move.restoreState });
+                } else {
+                    await chromeApi.windows.update(move.windowId, move.bounds);
+                }
+            } catch (err) {
+                console.warn(`Failed to restore window ${move.windowId} to display ${move.targetDisplayId}:`, err);
+            }
+        }));
+    }
+
+    async function loadSnapshot({ allowTopologyRestore = false } = {}) {
+        const rawDisplays = await chromeApi.system.display.getInfo();
+        const displays = filterUsableDisplays(rawDisplays);
         if (displays.length === 0) {
             return null;
         }
-        const [openWindows, localSettings, sessionState] = await Promise.all([
+        const [initialOpenWindows, localSettings, sessionState] = await Promise.all([
             chromeApi.windows.getAll(winTypes),
             loadLocalSettings(displays),
             loadSessionState(),
@@ -200,32 +277,107 @@ export function createChromeTileManager(chromeApi, options = {}) {
         const previousSerialized = JSON.stringify(sessionState);
         const margin = parseMargin(localSettings.margin);
         const denyList = DenyList.parse(localSettings.denylist);
+
+        let openWindows = initialOpenWindows;
+        let effectiveSessionState = sessionState;
+        const nowMs = nowFn();
+        const transition = planDisplayTopologyTransition(
+            displays,
+            openWindows,
+            sessionState,
+            margin,
+            nowMs,
+            teardownRollbackMs,
+        );
+
+        if (allowTopologyRestore && transition.restored) {
+            const exactSaved = transition.topologySnapshots[transition.currentTopologyKey]
+                ? transition.topologySnapshots[transition.currentTopologyKey].latest
+                : null;
+            const savedDisplays = exactSaved && Array.isArray(exactSaved.displays)
+                ? exactSaved.displays
+                : Object.values(transition.displaySnapshots)
+                    .map(entry => entry && entry.latest)
+                    .filter(Boolean);
+            await migrateDisplayLocalSettingsIfNeeded(transition.displayEntries, savedDisplays, localSettings);
+
+            const nextLastApplied = { ...(sessionState.lastAppliedBounds || {}) };
+            await executeCrossDisplayRestoreMoves(transition.movesToApply, nextLastApplied);
+            if (transition.movesToApply.length > 0) {
+                openWindows = await chromeApi.windows.getAll(winTypes);
+            }
+
+            effectiveSessionState = {
+                ...sessionState,
+                windowOrderByDisplay: transition.restoredWindowOrderByDisplay || sessionState.windowOrderByDisplay,
+                lastAppliedBounds: nextLastApplied,
+                activeTopologyKey: transition.currentTopologyKey,
+                activeDisplayIds: transition.currentDisplayIds,
+                activeDisplaySignatures: transition.currentDisplaySignatures,
+                topologySnapshots: transition.topologySnapshots,
+                displaySnapshots: transition.displaySnapshots,
+            };
+        } else if (allowTopologyRestore) {
+            effectiveSessionState = {
+                ...sessionState,
+                activeTopologyKey: transition.currentTopologyKey,
+                activeDisplayIds: transition.currentDisplayIds,
+                activeDisplaySignatures: transition.currentDisplaySignatures,
+                topologySnapshots: transition.topologySnapshots,
+                displaySnapshots: transition.displaySnapshots,
+            };
+        }
+
         const transientExcludedIds = new Set(dragTimers.keys());
         const reconciled = reconcileDisplayState(
             displays,
             openWindows,
-            sessionState,
+            effectiveSessionState,
             denyList,
             transientExcludedIds,
         );
 
         return {
             displays,
+            displayEntries: transition.displayEntries || assignDisplaySignatures(displays),
             openWindows,
             localSettings,
             margin,
             denyList,
             previousSerialized,
+            sessionMeta: {
+                activeTopologyKey: effectiveSessionState.activeTopologyKey,
+                activeDisplayIds: effectiveSessionState.activeDisplayIds,
+                activeDisplaySignatures: effectiveSessionState.activeDisplaySignatures,
+                topologySnapshots: effectiveSessionState.topologySnapshots,
+                displaySnapshots: effectiveSessionState.displaySnapshots,
+            },
             reconciled,
+        };
+    }
+
+    function buildSessionPayload(reconciled, sessionMeta) {
+        return {
+            windowOrderByDisplay: reconciled.windowOrderByDisplay,
+            excludedWindowIds: reconciled.excludedWindowIds,
+            lastAppliedBounds: reconciled.lastAppliedBounds,
+            activeTopologyKey: sessionMeta.activeTopologyKey,
+            activeDisplayIds: sessionMeta.activeDisplayIds,
+            activeDisplaySignatures: sessionMeta.activeDisplaySignatures,
+            topologySnapshots: sessionMeta.topologySnapshots,
+            displaySnapshots: sessionMeta.displaySnapshots,
         };
     }
 
     async function applyTiling(snapshot, force = false) {
         const {
             displays,
+            displayEntries,
+            openWindows,
             localSettings,
             margin,
             previousSerialized,
+            sessionMeta,
             reconciled,
         } = snapshot;
 
@@ -236,6 +388,7 @@ export function createChromeTileManager(chromeApi, options = {}) {
             lastAppliedBounds,
         } = reconciled;
 
+        const updatedWindowById = new Map(openWindows.map(win => [win.id, win]));
         const updateTasks = [];
         for (const display of displays) {
             const displaySettings = normalizeDisplaySettings(localSettings, display.id);
@@ -254,6 +407,7 @@ export function createChromeTileManager(chromeApi, options = {}) {
                     try {
                         const updated = await chromeApi.windows.update(item.windowId, item.targetBounds);
                         if (updated) {
+                            updatedWindowById.set(item.windowId, updated);
                             lastAppliedBounds[String(item.windowId)] = {
                                 requested: item.targetBounds,
                                 actual: extractBounds(updated),
@@ -270,11 +424,31 @@ export function createChromeTileManager(chromeApi, options = {}) {
             await Promise.all(updateTasks.map(fn => fn()));
         }
 
+        const nowMs = nowFn();
+        const latestSnapshot = captureTopologySnapshot(
+            displayEntries,
+            Array.from(updatedWindowById.values()),
+            reconciled,
+            nowMs,
+        );
+        const updatedHistory = recordTopologySnapshots(
+            sessionMeta,
+            sessionMeta.activeTopologyKey,
+            latestSnapshot,
+            nowMs,
+            teardownRollbackMs,
+        );
+
         await saveSessionState(
             {
                 windowOrderByDisplay,
                 excludedWindowIds,
                 lastAppliedBounds,
+                activeTopologyKey: sessionMeta.activeTopologyKey,
+                activeDisplayIds: sessionMeta.activeDisplayIds,
+                activeDisplaySignatures: sessionMeta.activeDisplaySignatures,
+                topologySnapshots: updatedHistory.topologySnapshots,
+                displaySnapshots: updatedHistory.displaySnapshots,
             },
             previousSerialized,
         );
@@ -285,7 +459,7 @@ export function createChromeTileManager(chromeApi, options = {}) {
             clearAllDragging();
         }
         if (dragTimers.size === 0 && (await isEnabled())) {
-            const snapshot = await loadSnapshot();
+            const snapshot = await loadSnapshot({ allowTopologyRestore: true });
             if (snapshot) {
                 await applyTiling(snapshot, force);
             }
@@ -484,11 +658,9 @@ export function createChromeTileManager(chromeApi, options = {}) {
                         }
                         snapshot.reconciled.windowOrderByDisplay[displayId] = nextOrder;
 
-                        await saveSessionState({
-                            windowOrderByDisplay: snapshot.reconciled.windowOrderByDisplay,
-                            excludedWindowIds: snapshot.reconciled.excludedWindowIds,
-                            lastAppliedBounds: snapshot.reconciled.lastAppliedBounds,
-                        });
+                        await saveSessionState(
+                            buildSessionPayload(snapshot.reconciled, snapshot.sessionMeta),
+                        );
 
                         await tileWindowsInternal(false);
                         return { ok: true, movedCount: tabsToMove.length, newWindowId: createdWindow.id };
@@ -705,11 +877,10 @@ export function createChromeTileManager(chromeApi, options = {}) {
                 );
                 delete snapshot.reconciled.lastAppliedBounds[String(focused.win.id)];
 
-                await saveSessionState({
-                    windowOrderByDisplay: nextOrders,
-                    excludedWindowIds: snapshot.reconciled.excludedWindowIds,
-                    lastAppliedBounds: snapshot.reconciled.lastAppliedBounds,
-                });
+                snapshot.reconciled.windowOrderByDisplay = nextOrders;
+                await saveSessionState(
+                    buildSessionPayload(snapshot.reconciled, snapshot.sessionMeta),
+                );
 
                 const area = targetDisplay.workArea;
                 const safeWidth = Number.isFinite(focused.win.width)
@@ -747,11 +918,10 @@ export function createChromeTileManager(chromeApi, options = {}) {
                 );
                 delete snapshot.reconciled.lastAppliedBounds[String(focused.win.id)];
 
-                await saveSessionState({
-                    windowOrderByDisplay: snapshot.reconciled.windowOrderByDisplay,
-                    excludedWindowIds: nextExcluded,
-                    lastAppliedBounds: snapshot.reconciled.lastAppliedBounds,
-                });
+                snapshot.reconciled.excludedWindowIds = nextExcluded;
+                await saveSessionState(
+                    buildSessionPayload(snapshot.reconciled, snapshot.sessionMeta),
+                );
 
                 await tileWindowsInternal(false);
             }
